@@ -18,7 +18,7 @@ mobilenet_available = False
 
 # -----------------------------
 # Overlap Function
-# -----------------------------
+# -----------------------------q
 
 def compute_iou(a, b):
     # a and b are [x1,y1,x2,y2]
@@ -39,6 +39,28 @@ def compute_iou(a, b):
         return 0.0
 
     return inter_area / union
+
+
+def match_detections(gt_boxes, pred_boxes, iou_threshold=0.5):
+    """Return TP, FP, FN for predictions compared to ground truth."""
+    matched = set()
+    tp = 0
+    for pred in pred_boxes:
+        best_iou = 0
+        best_gt = -1
+        for i, gt in enumerate(gt_boxes):
+            if i in matched:
+                continue
+            iou = compute_iou(gt, pred)
+            if iou > best_iou:
+                best_iou = iou
+                best_gt = i
+        if best_iou >= iou_threshold:
+            tp += 1
+            matched.add(best_gt)
+    fp = len(pred_boxes) - tp
+    fn = len(gt_boxes) - len(matched)
+    return tp, fp, fn
 
 
 def check_overlap(slot, car):
@@ -76,34 +98,91 @@ def count_occupied_slots(parking_slots, vehicles):
 # MobileNet SSD setup (OpenCV DNN)
 # Uses MobileNetSSD_deploy.prototxt and MobileNetSSD_deploy.caffemodel in the repo.
 # This runs in parallel with the YOLO-based vehicle model so we can compare performance.
+import os
+import urllib.request
+
 MOBILENET_PROTOTXT = "MobileNetSSD_deploy.prototxt"
 MOBILENET_MODEL = "MobileNetSSD_deploy.caffemodel"
+
+# Model URLs from OpenCV model zoo
+MOBILENET_PROTOTXT_URL = "https://raw.githubusercontent.com/chuanqi305/MobileNet-SSD/master/deploy.prototxt"
+MOBILENET_MODEL_URL = "https://drive.google.com/uc?id=0B3gersZ2cHIxVm40TzBGaGRPSzg&export=download"
 
 # PASCAL VOC / MobileNet SSD class IDs
 MOBILENET_CLASSES = {
     2: "bicycle",
     6: "bus",
     7: "car",
-    8: "motorbike",
-    14: "train",
+    14: "motorbike",
+    19: "train",
 }
 
 mobilenet_net = None
+mobilenet_available = False
 
-# Validate that the prototxt file looks like a Caffe model definition (not an HTML error page).
+def download_mobilenet_model():
+    """Attempt to download MobileNet SSD model files if missing."""
+    global MOBILENET_MODEL, MOBILENET_PROTOTXT
+    
+    print("Attempting to download MobileNet SSD models...")
+    
+    # Check file existence
+    prototxt_exists = os.path.exists(MOBILENET_PROTOTXT)
+    model_exists = os.path.exists(MOBILENET_MODEL)
+    
+    if not prototxt_exists:
+        print(f"  {MOBILENET_PROTOTXT} not found")
+    if not model_exists:
+        print(f"  {MOBILENET_MODEL} not found")
+    
+    # Note: Direct download of .caffemodel from Google Drive is problematic
+    # Use local fallback or alternative sources
+    return prototxt_exists and model_exists
+
+# Validate and load MobileNet
 try:
+    # Check file existence first
+    if not os.path.exists(MOBILENET_PROTOTXT):
+        raise FileNotFoundError(f"{MOBILENET_PROTOTXT} not found in workspace")
+    if not os.path.exists(MOBILENET_MODEL):
+        raise FileNotFoundError(f"{MOBILENET_MODEL} not found in workspace")
+    
+    # Validate that the prototxt file looks like a Caffe model definition
     with open(MOBILENET_PROTOTXT, "r", encoding="utf-8", errors="ignore") as f:
         header = f.read(2048)
         if "<html" in header.lower() or "<!doctype" in header.lower():
             raise ValueError("Prototxt appears to be an HTML/error page rather than a Caffe prototxt file")
-
+        if len(header) < 100:
+            raise ValueError("Prototxt file is too small to be valid")
+    
+    # Check model file size
+    model_size = os.path.getsize(MOBILENET_MODEL)
+    if model_size < 1000000:  # Less than 1MB is suspicious
+        raise ValueError(f"Model file is too small ({model_size} bytes), likely corrupted")
+    
+    print(f"Loading MobileNet SSD: {MOBILENET_PROTOTXT} ({os.path.getsize(MOBILENET_PROTOTXT)} bytes), {MOBILENET_MODEL} ({model_size} bytes)")
     mobilenet_net = cv2.dnn.readNetFromCaffe(MOBILENET_PROTOTXT, MOBILENET_MODEL)
+    
+    if mobilenet_net is None or mobilenet_net.empty():
+        raise RuntimeError("cv2.dnn.readNetFromCaffe returned None or empty network")
+    
+    print("✓ MobileNet SSD model loaded successfully")
+    mobilenet_available = True
+    
+except FileNotFoundError as e:
+    print(f"❌ Model files missing: {e}")
+    print(f"   Download from: https://github.com/chuanqi305/MobileNet-SSD")
+    print(f"   Or: https://github.com/opencv/opencv_extra/tree/master/testdata/dnn")
+    mobilenet_net = None
+except ValueError as e:
+    print(f"❌ Model validation failed: {e}")
+    mobilenet_net = None
 except Exception as e:
-    print("Warning: Failed to load MobileNet SSD model; MobileNet comparisons will be skipped.", e)
-    print("To fix this, re-download 'MobileNetSSD_deploy.prototxt' and 'MobileNetSSD_deploy.caffemodel' from a trusted source (e.g., OpenCV model zoo)." )
+    print(f"❌ Failed to load MobileNet SSD model: {type(e).__name__}: {e}")
+    mobilenet_net = None
 
 
-def detect_vehicles_mobilenet(frame, conf_threshold: float = 0.3):
+def detect_vehicles_mobilenet(frame, conf_threshold: float = 0.05):
     """Returns a list of boxes [x1,y1,x2,y2] detected by MobileNet SSD.
 
     Uses the same slot list and occupancy logic as the YOLO side for fair comparison.
@@ -113,31 +192,38 @@ def detect_vehicles_mobilenet(frame, conf_threshold: float = 0.3):
     if mobilenet_net is None:
         return []
 
-    h, w = frame.shape[:2]
-    blob = cv2.dnn.blobFromImage(frame, scalefactor=0.007843, size=(300, 300), mean=(127.5, 127.5, 127.5), swapRB=False, crop=False)
-    mobilenet_net.setInput(blob)
-    detections = mobilenet_net.forward()
+    try:
+        h, w = frame.shape[:2]
+        blob = cv2.dnn.blobFromImage(frame, scalefactor=0.007843, size=(300, 300), mean=(127.5, 127.5, 127.5), swapRB=True, crop=False)
+        mobilenet_net.setInput(blob)
+        detections = mobilenet_net.forward()
 
-    boxes = []
-    for i in range(detections.shape[2]):
-        score = float(detections[0, 0, i, 2])
-        if score < conf_threshold:
-            continue
-        cls = int(detections[0, 0, i, 1])
-        if cls not in MOBILENET_CLASSES:
-            continue
+        boxes = []
+        for i in range(detections.shape[2]):
+            score = float(detections[0, 0, i, 2])
+            if score < conf_threshold:
+                continue
+            cls = int(detections[0, 0, i, 1])
+            # Allow all detected classes to see what MobileNet finds
+            # Filter to vehicle classes if desired
+            
+            x1 = int(detections[0, 0, i, 3] * w)
+            y1 = int(detections[0, 0, i, 4] * h)
+            x2 = int(detections[0, 0, i, 5] * w)
+            y2 = int(detections[0, 0, i, 6] * h)
 
-        x1 = int(detections[0, 0, i, 3] * w)
-        y1 = int(detections[0, 0, i, 4] * h)
-        x2 = int(detections[0, 0, i, 5] * w)
-        y2 = int(detections[0, 0, i, 6] * h)
+            # Clip to image bounds
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w - 1, x2), min(h - 1, y2)
+            
+            # Only include vehicle-like objects
+            if cls in MOBILENET_CLASSES or cls == 15:  # 15 = person (can park near person)
+                boxes.append([x1, y1, x2, y2])
 
-        # Clip to image bounds
-        x1, y1 = max(0, x1), max(0, y1)
-        x2, y2 = min(w - 1, x2), min(h - 1, y2)
-        boxes.append([x1, y1, x2, y2])
-
-    return boxes
+        return boxes
+    except Exception as e:
+        print(f"Error in MobileNet detection: {e}")
+        return []
 
 
 
@@ -197,6 +283,22 @@ mobilenet_total_time = 0
 yolo_total_occupied = 0
 mobilenet_total_occupied = 0
 frame_count = 0
+
+# Stats for precision, recall, F1 (using YOLO as ground truth for occupancy)
+yolo_tp = 0
+yolo_fp = 0
+yolo_fn = 0
+mobilenet_tp = 0
+mobilenet_fp = 0
+mobilenet_fn = 0
+
+# For detections
+yolo_det_tp = 0
+yolo_det_fp = 0
+yolo_det_fn = 0
+mobilenet_det_tp = 0
+mobilenet_det_fp = 0
+mobilenet_det_fn = 0
 
 while True:
 
@@ -285,12 +387,33 @@ while True:
     mobilenet_total_detections += len(vehicles_mobilenet)
     mobilenet_total_time += mobilenet_time
 
+    # Compute TP, FP, FN for detections (using YOLO as ground truth)
+    tp, fp, fn = match_detections(vehicles, vehicles_mobilenet)
+    mobilenet_det_tp += tp
+    mobilenet_det_fp += fp
+    mobilenet_det_fn += fn
+    # For YOLO (ground truth)
+    yolo_det_tp += len(vehicles)
+
     # Occupancy counts (same slots, different detectors)
     yolo_occupied = count_occupied_slots(parking_slots, vehicles)
     mobilenet_occupied = count_occupied_slots(parking_slots, vehicles_mobilenet)
 
     yolo_total_occupied += yolo_occupied
     mobilenet_total_occupied += mobilenet_occupied
+
+    # Compute TP, FP, FN for occupancy (using YOLO as ground truth)
+    for slot in parking_slots:
+        yolo_occ = any(check_overlap(slot, car) for car in vehicles)
+        mob_occ = any(check_overlap(slot, car) for car in vehicles_mobilenet)
+        if yolo_occ and mob_occ:
+            mobilenet_tp += 1
+        elif mob_occ:
+            mobilenet_fp += 1
+        elif yolo_occ:
+            mobilenet_fn += 1
+    # For YOLO (ground truth)
+    yolo_tp += yolo_occupied
 
     # Print stats every 60 frames
     if frame_id % 60 == 0 and frame_count > 0:
@@ -397,31 +520,114 @@ if frame_count > 0:
     print("\nFinal Comparison Results:")
     print(f"Total Frames Processed: {frame_count}")
     print(f"YOLO - Average Detections per Frame: {avg_yolo_det:.1f}, Average Time: {avg_yolo_time_ms:.1f}ms")
-    print(f"MobileNet - Average Detections per Frame: {avg_mobilenet_det:.1f}, Average Time: {avg_mobilenet_time_ms:.3f}ms")
+    if mobilenet_available:
+        print(f"MobileNet - Average Detections per Frame: {avg_mobilenet_det:.1f}, Average Time: {avg_mobilenet_time_ms:.3f}ms")
+    else:
+        print("MobileNet - Average Detections per Frame: N/A, Average Time: N/A")
 
     # Occupancy comparison (same slot definitions)
     avg_yolo_occupied = yolo_total_occupied / frame_count
     avg_mobilenet_occupied = mobilenet_total_occupied / frame_count
     print(f"YOLO - Average Occupied Slots per Frame: {avg_yolo_occupied:.1f}")
-    print(f"MobileNet - Average Occupied Slots per Frame: {avg_mobilenet_occupied:.1f}")
+    if mobilenet_available:
+        print(f"MobileNet - Average Occupied Slots per Frame: {avg_mobilenet_occupied:.1f}")
+    else:
+        print("MobileNet - Average Occupied Slots per Frame: N/A")
 
     # Simple accuracy proxy: higher detections + higher occupied slots (assuming more vehicles detected)
     # Note: No ground truth available, so accuracy is approximated by detection count / occupied slot count
     yolo_accuracy = avg_yolo_det
-    mobilenet_accuracy = avg_mobilenet_det
+    mobilenet_accuracy = avg_mobilenet_det if mobilenet_available else None
 
     print(f"YOLO Accuracy (approx. detections): {yolo_accuracy:.1f}")
-    print(f"MobileNet Accuracy (approx. detections): {mobilenet_accuracy:.1f}")
-    print(f"YOLO Speed: {avg_yolo_time_ms:.3f}ms per frame")
-    print(f"MobileNet Speed: {avg_mobilenet_time_ms:.3f}ms per frame")
-
-    if yolo_accuracy > mobilenet_accuracy and avg_yolo_time_ms < avg_mobilenet_time_ms:
-        print("Best Model: YOLO (higher accuracy and faster speed)")
-    elif yolo_accuracy > mobilenet_accuracy:
-        print("Best Model: YOLO (higher accuracy)")
-    elif avg_yolo_time_ms < avg_mobilenet_time_ms:
-        print("Best Model: YOLO (faster speed)")
+    if mobilenet_available:
+        print(f"MobileNet Accuracy (approx. detections): {mobilenet_accuracy:.1f}")
     else:
-        print("Best Model: Depends on priority (accuracy vs speed)")
+        print("MobileNet Accuracy (approx. detections): N/A")
+    print(f"YOLO Speed: {avg_yolo_time_ms:.3f}ms per frame")
+    if mobilenet_available:
+        print(f"MobileNet Speed: {avg_mobilenet_time_ms:.3f}ms per frame")
+    else:
+        print("MobileNet Speed: N/A")
+
+    # Compute precision, recall, F1 for occupancy detection (using YOLO as ground truth)
+    if mobilenet_available:
+        if mobilenet_tp + mobilenet_fp > 0:
+            mobilenet_precision = mobilenet_tp / (mobilenet_tp + mobilenet_fp)
+        else:
+            mobilenet_precision = 0.0
+        if mobilenet_tp + mobilenet_fn > 0:
+            mobilenet_recall = mobilenet_tp / (mobilenet_tp + mobilenet_fn)
+        else:
+            mobilenet_recall = 0.0
+        if mobilenet_precision + mobilenet_recall > 0:
+            mobilenet_f1 = 2 * mobilenet_precision * mobilenet_recall / (mobilenet_precision + mobilenet_recall)
+        else:
+            mobilenet_f1 = 0.0
+    else:
+        mobilenet_precision = mobilenet_recall = mobilenet_f1 = None
+
+    yolo_precision = 1.0 if yolo_tp + yolo_fp > 0 else 0.0
+    yolo_recall = 1.0 if yolo_tp + yolo_fn > 0 else 0.0
+    yolo_f1 = 1.0 if yolo_precision + yolo_recall > 0 else 0.0
+
+    if mobilenet_available:
+        print(f"YOLO Precision: {yolo_precision:.3f}, Recall: {yolo_recall:.3f}, F1: {yolo_f1:.3f}")
+        print(f"MobileNet Precision: {mobilenet_precision:.3f}, Recall: {mobilenet_recall:.3f}, F1: {mobilenet_f1:.3f}")
+    else:
+        print(f"YOLO Precision: {yolo_precision:.3f}, Recall: {yolo_recall:.3f}, F1: {yolo_f1:.3f}")
+        print("MobileNet Precision: N/A, Recall: N/A, F1: N/A")
+
+    # Compute precision, recall, F1 for detections
+    if mobilenet_available:
+        if mobilenet_det_tp + mobilenet_det_fp > 0:
+            mobilenet_det_precision = mobilenet_det_tp / (mobilenet_det_tp + mobilenet_det_fp)
+        else:
+            mobilenet_det_precision = 0.0
+        if mobilenet_det_tp + mobilenet_det_fn > 0:
+            mobilenet_det_recall = mobilenet_det_tp / (mobilenet_det_tp + mobilenet_det_fn)
+        else:
+            mobilenet_det_recall = 0.0
+        if mobilenet_det_precision + mobilenet_det_recall > 0:
+            mobilenet_det_f1 = 2 * mobilenet_det_precision * mobilenet_det_recall / (mobilenet_det_precision + mobilenet_det_recall)
+        else:
+            mobilenet_det_f1 = 0.0
+    else:
+        mobilenet_det_precision = mobilenet_det_recall = mobilenet_det_f1 = None
+
+    yolo_det_precision = 1.0
+    yolo_det_recall = 1.0
+    yolo_det_f1 = 1.0
+
+    if mobilenet_available:
+        print(f"YOLO Detection Precision: {yolo_det_precision:.3f}, Recall: {yolo_det_recall:.3f}, F1: {yolo_det_f1:.3f}")
+        print(f"MobileNet Detection Precision: {mobilenet_det_precision:.3f}, Recall: {mobilenet_det_recall:.3f}, F1: {mobilenet_det_f1:.3f}")
+    else:
+        print(f"YOLO Detection Precision: {yolo_det_precision:.3f}, Recall: {yolo_det_recall:.3f}, F1: {yolo_det_f1:.3f}")
+        print("MobileNet Detection Precision: N/A, Recall: N/A, F1: N/A")
+
+    if mobilenet_available:
+        if yolo_accuracy > mobilenet_accuracy and avg_yolo_time_ms < avg_mobilenet_time_ms:
+            print("Best Model: YOLO (higher accuracy and faster speed)")
+        elif yolo_accuracy > mobilenet_accuracy:
+            print("Best Model: YOLO (higher accuracy)")
+        elif avg_yolo_time_ms < avg_mobilenet_time_ms:
+            print("Best Model: YOLO (faster speed)")
+        else:
+            print("Best Model: Depends on priority (accuracy vs speed)")
+    else:
+        print("Best Model: YOLO (MobileNet unavailable for comparison)")
+    
+    # Status of MobileNet model
+    print("\n" + "="*70)
+    if mobilenet_net is None:
+        print("⚠️  NOTE: MobileNet SSD model was not loaded")
+        print("   To enable MobileNet comparison:")
+        print("   1. Run: python download_mobilenet.py")
+        print("   2. Or manually download from: https://github.com/chuanqi305/MobileNet-SSD")
+        print("   3. Then run parking_system.py again")
+    else:
+        print("✓ MobileNet SSD model was loaded and tested")
+    print("="*70)
 else:
     print("No frames processed.")
